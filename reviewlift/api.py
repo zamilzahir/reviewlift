@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from reviewlift.agents.supervisor import Supervisor
 from reviewlift.memory.store import MemoryStore
+from reviewlift.tools.github_pr import PRFetchError, fetch_pr_diff, parse_pr_url
 from reviewlift.tools.mcp_server import get_diff
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -37,6 +38,10 @@ class ReviewRequest(BaseModel):
     label: str = "pasted-diff"
 
 
+class PRReviewRequest(BaseModel):
+    url: str
+
+
 def _client_ip(request: Request) -> str:
     # Behind a tunnel/proxy the real visitor IP arrives in these headers
     fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
@@ -48,7 +53,10 @@ def _client_ip(request: Request) -> str:
 def _enforce_limits(request: Request, diff: str) -> None:
     if len(diff) > MAX_DIFF_CHARS:
         raise HTTPException(413, f"Diff too long for the public demo (max {MAX_DIFF_CHARS} characters).")
+    _enforce_rate(request)
 
+
+def _enforce_rate(request: Request) -> None:
     now = time.time()
     hits = _hits[_client_ip(request)]
     while hits and now - hits[0] > 60:
@@ -93,6 +101,34 @@ def _run_review(label: str, diff: str) -> dict:
 def review_diff(req: ReviewRequest, request: Request):
     _enforce_limits(request, req.diff)
     return _run_review(req.label, req.diff)
+
+
+@app.post("/api/review-pr")
+def review_pr_link(req: PRReviewRequest, request: Request):
+    """Review a public GitHub pull request given its link."""
+    try:
+        parse_pr_url(req.url)  # reject bad links before spending a rate-limit slot
+    except PRFetchError as e:
+        raise HTTPException(e.status, str(e))
+
+    _enforce_rate(request)  # counts the fetch itself, so GitHub is protected too
+    try:
+        pr = fetch_pr_diff(req.url, MAX_DIFF_CHARS)
+    except PRFetchError as e:
+        raise HTTPException(e.status, str(e))
+
+    output = _run_review(pr.label, pr.diff)
+    output["pr"] = {
+        "label": pr.label,
+        "url": f"https://github.com/{pr.owner}/{pr.repo}/pull/{pr.number}",
+        "files_total": pr.files_total,
+        "files_included": pr.files_included,
+        "skipped": pr.skipped[:20],
+        "trimmed_file": pr.trimmed_file,
+        "truncated": pr.truncated,
+        "diff": pr.diff,
+    }
+    return output
 
 
 @app.get("/api/review/{pr_id}")

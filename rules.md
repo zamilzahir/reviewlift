@@ -54,3 +54,43 @@ Run across all 4 planted-bug PRs (buggy-calculator#1 through #4), 3 modes each, 
 - Replace pure confidence-threshold escalation with a second, independent trigger (diff size, changed-function risk) to catch confidently-wrong low-tier reviews.
 - Expand the keyword list based on false-negative analysis over a larger PR sample, rather than the 11 keywords chosen up front.
 - Investigate why adaptive runs slower than expected — potential parallelism improvements in how escalation chains are scheduled across files within a single PR.
+
+## 6. Escalation policy v2
+
+### Why v2
+
+Reading the prompts showed that the low tier is asked to review for "style and naming issues only". When phi3 returned confidence 1.0 on a diff that deleted a divide-by-zero check, it was reporting honestly on the task it was given: there were no style issues. Confidence cannot catch a bug the tier was never asked to look for. The fix is to route by the kind of change first, and treat confidence as one signal among several.
+
+### Where a chunk starts (assess_risk)
+
+Each file chunk gets a risk score from free signals, with no model call:
+
+| Signal | Points |
+|---|---|
+| Sensitive keyword in a changed line or the file path (auth, password, token, sql, payment, security, encrypt, eval/exec, api key, secret), matched on whole words so "author" and "tokenizer" do not match, comment lines ignored | 3 |
+| Dangerous pattern in an added line (shell execution, unsafe deserialization, TLS verification off, hardcoded credential, weak hash) | 3 |
+| Removed safety check (a deleted if, assert, raise, try, validation call, or comparison against 0 or None) | 2 |
+| Large change (80+ changed lines) or very large (200+) | 1 or 2 |
+| Logic change, only counted when nothing else flagged the chunk | 1 |
+
+Score 3 or more starts at advanced, 1 or 2 at mid, 0 at low. Only changes that touch no logic (renames, imports, comments, whitespace) start at the style-only low tier. Set STYLE_ONLY_LOW_TIER = False in router.py to restore the old behavior.
+
+### When a chunk climbs (escalation_reason)
+
+The confidence threshold is risk-adjusted: 0.6 plus 0.1 per risk point, capped at 0.9. A chunk escalates when any of these is true:
+
+- model_error: the model call failed.
+- low_confidence: confidence is below the risk-adjusted threshold.
+- silent_on_risky_change: a free tier found nothing on a chunk with risk score 2 or more.
+- verify_critical: a free tier reported a critical finding, so the next tier confirms it.
+
+Each climb passes the earlier findings up and asks the next tier to keep the real ones, drop the wrong ones and add what was missed. If the top tier fails (for example a missing API key), the supervisor keeps the last answer from a tier that did respond, and records a note, instead of returning an empty result.
+
+Every escalation records its reason, and every file records its routing signals. Both appear in trace_summary and on the web page.
+
+### Limitations
+
+- The weights and thresholds above are hand-set, not fitted. They should be tuned against a larger benchmark with precision and recall, not only finding counts.
+- Heuristics are regexes on diff text, not static analysis. They will have false positives and false negatives.
+- verify_critical can raise paid calls, because a critical finding from a free tier always goes up a tier. Measure the cost before and after.
+- Sending logic changes to mid instead of low trades some latency for coverage. Re-run the benchmark to see the effect on both cost and time.

@@ -5,11 +5,24 @@ from reviewlift.agents.low_tier_reviewer import LowTierReviewerAgent
 from reviewlift.agents.mid_tier_reviewer import MidTierReviewerAgent
 from reviewlift.core.diff_split import split_diff_by_file
 from reviewlift.core.models import CostReport, ReviewResult
-from reviewlift.core.router import classify_chunk, next_tier, should_escalate
+from reviewlift.core.router import RiskAssessment, assess_risk, escalation_reason, next_tier
 from reviewlift.core.tracing import Tracer
 
 MAX_WORKERS = 4
 VALID_MODES = ("adaptive", "free_only", "smart_only")
+
+
+def build_verification_chunk(content: str, findings: list) -> str:
+    """Append an earlier tier's findings to the diff so the next tier verifies them
+    (keep the real ones, drop the wrong ones, add what was missed) instead of
+    starting from scratch."""
+    notes = "\n".join(f"- {f.file}:{f.line} [{f.severity}] {f.message}" for f in findings)
+    return (
+        f"{content}\n\n"
+        "A previous reviewer reported the issues below. Check each one against the diff above: "
+        "keep the ones that are real, drop the ones that are wrong, and add anything that was missed.\n"
+        f"{notes}\n"
+    )
 
 
 class Supervisor:
@@ -17,8 +30,11 @@ class Supervisor:
     concurrently, and merges results.
 
     mode controls routing, so the same PR can be benchmarked three ways:
-    - "adaptive" (default): real ReviewLift behavior — router picks the
-      starting tier, escalates on low confidence, up to advanced.
+    - "adaptive" (default): real ReviewLift behavior. A risk score picks the
+      starting tier, then several triggers (low confidence, a model error, a
+      silent result on a risky change, a critical finding to verify) decide
+      whether to climb. Each climb passes the earlier findings up for
+      verification.
     - "free_only": simulates never paying for the advanced tier. Starts at
       low, always takes one free upgrade to mid, but never reaches advanced.
     - "smart_only": simulates sending everything to the expensive model.
@@ -37,12 +53,12 @@ class Supervisor:
         self.max_workers = max_workers
         self.mode = mode
 
-    def _starting_tier(self, content: str) -> str:
+    def _starting_tier(self, assessment: RiskAssessment) -> str:
         if self.mode == "smart_only":
             return "advanced"
         if self.mode == "free_only":
             return "low"
-        return classify_chunk(content)
+        return assessment.start_tier
 
     def _next_tier(self, current_tier: str) -> str | None:
         if self.mode == "smart_only":
@@ -51,12 +67,24 @@ class Supervisor:
             return "mid" if current_tier == "low" else None
         return next_tier(current_tier)
 
+    def _escalation_reason(self, tier: str, result: ReviewResult, assessment: RiskAssessment) -> str | None:
+        if self.mode == "adaptive":
+            return escalation_reason(tier, result, assessment)
+        if self.mode == "free_only":
+            return "free_upgrade" if tier == "low" else None
+        return None  # smart_only
+
     def _review_chunk(self, file_name: str, content: str) -> tuple[ReviewResult, CostReport]:
-        tier = self._starting_tier(content)
+        assessment = assess_risk(content, file_name)
+        tier = self._starting_tier(assessment)
+        self.tracer.log_chunk(file_name, assessment.score, assessment.signals, tier)
+
         chunk_cost = CostReport()
+        payload = content
+        last_good: ReviewResult | None = None  # most recent result from a model that answered
 
         while True:
-            result = self.tiers[tier].review(content)
+            result = self.tiers[tier].review(payload)
 
             if tier == "advanced":
                 chunk_cost.smart_calls += 1
@@ -65,14 +93,12 @@ class Supervisor:
             chunk_cost.total_cost_usd += result.cost_usd
             chunk_cost.seconds_elapsed += result.seconds_elapsed
 
-            if self.mode == "adaptive":
-                should_climb = should_escalate(result.confidence)
-            elif self.mode == "free_only":
-                should_climb = tier == "low"
-            else:  # smart_only
-                should_climb = False
+            failed = result.model_used.endswith("_error")
+            if not failed:
+                last_good = result
 
-            escalated_to = self._next_tier(tier) if should_climb else None
+            reason = self._escalation_reason(tier, result, assessment)
+            escalated_to = self._next_tier(tier) if reason else None
 
             self.tracer.log_call(
                 tier=tier,
@@ -81,10 +107,21 @@ class Supervisor:
                 cost_usd=result.cost_usd,
                 seconds_elapsed=result.seconds_elapsed,
                 escalated=escalated_to is not None,
+                reason=reason if escalated_to is not None else "",
             )
 
             if escalated_to is None:
+                if failed and last_good is not None:
+                    # The top tier failed (for example a missing API key). Keep the
+                    # earlier tier's answer instead of returning an empty result.
+                    self.tracer.note(f"{file_name}: {tier} failed, kept the {last_good.model_used} result")
+                    return last_good, chunk_cost
                 return result, chunk_cost
+
+            if result.findings and not failed:
+                payload = build_verification_chunk(content, result.findings)
+            else:
+                payload = content
             tier = escalated_to
 
     def review(self, diff: str) -> tuple[ReviewResult, CostReport]:
