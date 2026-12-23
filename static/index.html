@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ReviewLift</title>
+<style>
+  :root {
+    --navy:#1F2A5E; --ice:#D8E3F5; --amber:#E4A857;
+    --text:#2B3350; --muted:#6B7390; --card:#F6F7FB; --border:#E4E8F2;
+    --critical:#B3453F; --high:#C2692B; --warning:#B8860B; --info:#3E62A6;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI",Arial,sans-serif; background:#FCFCFD; color:var(--text); }
+  h1,h2 { font-family:Georgia,"Times New Roman",serif; font-weight:normal; }
+  header { background:var(--navy); color:#fff; padding:3rem 2rem 2.7rem; text-align:center; }
+  header h1 { margin:0; font-size:2.7rem; letter-spacing:.3px; }
+  header p { margin:.6rem 0 0; color:#B9C6E8; font-style:italic; }
+  main { max-width:900px; margin:0 auto; padding:2.2rem 2rem 4rem; }
+
+  label { display:block; font-size:.8rem; letter-spacing:.4px; text-transform:uppercase; color:var(--muted); margin-bottom:.5rem; }
+  textarea { width:100%; min-height:190px; padding:1rem 1.1rem; font:0.88rem/1.5 "SF Mono",Consolas,monospace;
+    border:1.5px solid var(--border); border-radius:10px; outline:none; resize:vertical; background:#fff; color:var(--text); }
+  textarea:focus { border-color:var(--navy); }
+  .actions { display:flex; gap:.75rem; margin:1rem 0 2.4rem; }
+  button { font-size:.95rem; font-weight:600; padding:.8rem 1.6rem; border-radius:10px; cursor:pointer; border:none; }
+  .primary { background:var(--navy); color:#fff; }
+  .primary:hover { background:#2a3672; }
+  .primary:disabled { opacity:.55; cursor:default; }
+  .ghost { background:transparent; color:var(--navy); border:1.5px solid var(--border); }
+  .ghost:hover { border-color:var(--navy); }
+
+  .fade-in { animation:fade .45s ease both; }
+  @keyframes fade { from{opacity:0;transform:translateY(8px);} to{opacity:1;transform:none;} }
+
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:.9rem; margin-bottom:1.2rem; }
+  .stat { background:var(--ice); border-radius:12px; padding:1.2rem .8rem; text-align:center; }
+  .stat .n { font-family:Georgia,serif; font-size:1.8rem; color:var(--navy); }
+  .stat .l { font-size:.76rem; color:var(--muted); margin-top:.3rem; }
+
+  .route { background:var(--card); border-radius:12px; padding:1rem 1.2rem; margin-bottom:2.2rem; font-size:.9rem; color:var(--muted); }
+  .route b { color:var(--navy); }
+  .pill { display:inline-block; padding:.15rem .65rem; margin:0 .2rem; border-radius:20px; font-size:.78rem; font-weight:600; background:#fff; border:1px solid var(--border); color:var(--navy); }
+  .pill.paid { background:var(--amber); border-color:var(--amber); }
+
+  h2 { font-size:1.4rem; color:var(--navy); margin:0 0 1rem; }
+  .finding { background:var(--card); border-left:4px solid var(--info); border-radius:8px; padding:1rem 1.3rem; margin-bottom:.75rem; }
+  .finding.critical { border-left-color:var(--critical); }
+  .finding.high { border-left-color:var(--high); }
+  .finding.warning, .finding.medium { border-left-color:var(--warning); }
+  .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:.4rem; }
+  .file { font-family:"SF Mono",Consolas,monospace; font-size:.82rem; color:var(--muted); }
+  .badge { font-size:.68rem; font-weight:600; text-transform:uppercase; letter-spacing:.4px; padding:.22rem .65rem; border-radius:20px; color:#fff; background:var(--info); }
+  .badge.critical { background:var(--critical); } .badge.high { background:var(--high); }
+  .badge.warning, .badge.medium { background:var(--warning); }
+  .msg { font-size:.95rem; line-height:1.5; }
+  .note { text-align:center; padding:2.2rem; color:var(--muted); background:var(--card); border-radius:12px; font-style:italic; }
+  .err { text-align:center; color:var(--critical); padding:2rem 1rem; }
+  @media (max-width:640px){ .stats{grid-template-columns:repeat(2,1fr);} }
+</style>
+</head>
+<body>
+<header>
+  <h1>ReviewLift</h1>
+  <p>Cost-efficient AI code review via multi-agent model routing</p>
+</header>
+
+<main>
+  <label for="diff">Paste a code diff</label>
+  <textarea id="diff" spellcheck="false" placeholder="diff --git a/app.py b/app.py&#10;+def add(a, b):&#10;+    return a+b"></textarea>
+  <div class="actions">
+    <button id="go" class="primary" onclick="runReview()">Review</button>
+    <button class="ghost" onclick="loadSample()">Load sample (auth bug)</button>
+  </div>
+  <div id="out"></div>
+</main>
+
+<script>
+const SAMPLE = `diff --git a/auth.py b/auth.py
++def check_password(input_pw, real_pw):
++    return input_pw == real_pw
+`;
+const $ = id => document.getElementById(id);
+const esc = s => { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; };
+
+function loadSample() { $('diff').value = SAMPLE; }
+
+async function runReview() {
+  const diff = $('diff').value;
+  if (!diff.trim()) { $('out').innerHTML = '<div class="err">Paste a diff first.</div>'; return; }
+  const btn = $('go');
+  btn.disabled = true; btn.textContent = 'Reviewing...';
+  $('out').innerHTML = '<div class="note fade-in">Running the pipeline. Local models can take a few seconds.</div>';
+  try {
+    const res = await fetch('/api/review', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ diff, label: 'pasted-diff' })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+    render(data);
+  } catch (e) {
+    $('out').innerHTML = `<div class="err fade-in">${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Review';
+  }
+}
+
+function render(d) {
+  const c = d.cost_report || {}, t = d.trace_summary || {}, f = d.findings || [];
+  const tiers = t.calls_by_tier || {};
+  const names = {low:'Low tier', mid:'Mid tier', advanced:'Advanced tier'};
+  const route = Object.keys(tiers).length
+    ? Object.entries(tiers).map(([k,v]) => `<span class="pill ${k==='advanced'?'paid':''}">${names[k]||esc(k)} &times; ${v}</span>`).join('')
+    : '<span class="pill">no trace data</span>';
+
+  const findings = f.length
+    ? f.map(x => `
+      <div class="finding ${esc(x.severity)}">
+        <div class="top"><span class="file">${esc(x.file)}:${esc(x.line)}</span>
+        <span class="badge ${esc(x.severity)}">${esc(x.severity)}</span></div>
+        <div class="msg">${esc(x.message)}</div>
+      </div>`).join('')
+    : '<div class="note">No issues found. This change looks clean.</div>';
+
+  $('out').innerHTML = `
+    <div class="fade-in">
+      <div class="stats">
+        <div class="stat"><div class="n">${Number(d.confidence ?? 0).toFixed(2)}</div><div class="l">Final confidence</div></div>
+        <div class="stat"><div class="n">$${Number(c.total_cost_usd ?? 0).toFixed(4)}</div><div class="l">Total cost</div></div>
+        <div class="stat"><div class="n">${c.free_calls ?? 0}</div><div class="l">Free-tier calls</div></div>
+        <div class="stat"><div class="n">${c.smart_calls ?? 0}</div><div class="l">Paid-tier calls</div></div>
+      </div>
+      <div class="route"><b>Route taken:</b> ${route}
+        &nbsp; ${t.escalations ?? 0} escalation${(t.escalations ?? 0) === 1 ? '' : 's'}</div>
+      <h2>Findings (${f.length})</h2>
+      ${findings}
+    </div>`;
+}
+</script>
+</body>
+</html>
